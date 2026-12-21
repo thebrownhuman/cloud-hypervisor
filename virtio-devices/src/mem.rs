@@ -328,9 +328,41 @@ impl Request {
         })
     }
 
+    /// Finds a response buffer to report a request that failed to parse.
+    ///
+    /// This is the last descriptor left in the chain, if it is device-writable
+    /// and large enough for a response.
+    fn find_status_addr<M>(desc_chain: &mut DescriptorChain<M>) -> Option<GuestAddress>
+    where
+        M: Deref,
+        M::Target: GuestMemoryBackend,
+    {
+        let status_desc = desc_chain.by_ref().last()?;
+        if status_desc.has_next()
+            || !status_desc.is_write_only()
+            || (status_desc.len() as usize) < size_of::<VirtioMemResp>()
+            || !desc_chain
+                .memory()
+                .check_range(status_desc.addr(), status_desc.len() as usize)
+        {
+            return None;
+        }
+
+        Some(status_desc.addr())
+    }
+
     fn send_response<M: GuestMemoryBackend>(
         &self,
         mem: &M,
+        resp_type: u16,
+        state: u16,
+    ) -> Result<u32, Error> {
+        Self::write_response(mem, self.status_addr, resp_type, state)
+    }
+
+    fn write_response<M: GuestMemoryBackend>(
+        mem: &M,
+        status_addr: GuestAddress,
         resp_type: u16,
         state: u16,
     ) -> Result<u32, Error> {
@@ -339,7 +371,7 @@ impl Request {
             state,
             ..Default::default()
         };
-        mem.write_slice(resp.as_bytes(), self.status_addr)
+        mem.write_slice(resp.as_bytes(), status_addr)
             .map_err(Error::GuestMemory)?;
         Ok(size_of::<VirtioMemResp>() as u32)
     }
@@ -656,8 +688,20 @@ impl MemEpollHandler {
                 Ok(r) => r,
                 Err(e) => {
                     warn!("Failed to parse virtio-mem request: {e}");
+                    // Drivers may read the response without looking at the used
+                    // length, so an untouched buffer would still hold the
+                    // response to an earlier request.
+                    let len = match Request::find_status_addr(&mut desc_chain) {
+                        Some(status_addr) => Request::write_response(
+                            desc_chain.memory(),
+                            status_addr,
+                            VIRTIO_MEM_RESP_ERROR,
+                            0,
+                        )?,
+                        None => 0,
+                    };
                     self.queue
-                        .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                        .add_used(desc_chain.memory(), desc_chain.head_index(), len)
                         .map_err(Error::QueueAddUsed)?;
                     used_descs = true;
                     continue;
@@ -1042,7 +1086,12 @@ impl Migratable for Mem {}
 
 #[cfg(test)]
 mod tests {
+    use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+    use vm_virtio::queue::testing::VirtQueue;
+    use vmm_sys_util::eventfd::EFD_NONBLOCK;
+
     use super::*;
+    use crate::vsock::tests::NoopVirtioInterrupt;
 
     #[derive(Default)]
     struct RecordingDmaMapping {
@@ -1122,6 +1171,86 @@ mod tests {
         assert_eq!(
             *second.unmaps.lock().unwrap(),
             vec![(0, VIRTIO_MEM_DEFAULT_BLOCK_SIZE)]
+        );
+    }
+
+    /// Runs one request whose request descriptor is `req_len` bytes with
+    /// `req_flags`, followed by a device-writable response descriptor of
+    /// `resp_len` bytes. Returns the used length and the response type found
+    /// in the response buffer, which starts out holding an ACK.
+    fn process_request(req_len: u32, req_flags: u32, resp_len: u32) -> (u32, u16) {
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = guest_memory.memory();
+        let vq = VirtQueue::new(GuestAddress(0x1000), &*mem, 2);
+        let req = VirtioMemReq {
+            req_type: VIRTIO_MEM_REQ_STATE,
+            ..Default::default()
+        };
+        mem.write_slice(req.as_bytes(), GuestAddress(0x2000))
+            .unwrap();
+        let stale = VirtioMemResp {
+            resp_type: VIRTIO_MEM_RESP_ACK,
+            ..Default::default()
+        };
+        mem.write_slice(stale.as_bytes(), GuestAddress(0x3000))
+            .unwrap();
+        vq.dtable[0].set(0x2000, req_len, (VRING_DESC_F_NEXT | req_flags) as u16, 1);
+        vq.dtable[1].set(0x3000, resp_len, VRING_DESC_F_WRITE as u16, 0);
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+
+        let region_size = VIRTIO_MEM_DEFAULT_BLOCK_SIZE;
+        let region = Arc::new(
+            vm_memory::GuestRegionMmap::from_range(GuestAddress(0), region_size as usize, None)
+                .unwrap()
+                .into(),
+        );
+        let evt = || EventFd::new(EFD_NONBLOCK).unwrap();
+        let mut handler = MemEpollHandler {
+            mem: guest_memory.clone(),
+            region,
+            host_fd: None,
+            blocks_state: Arc::new(Mutex::new(BlocksState::new(region_size))),
+            config: Arc::new(Mutex::new(VirtioMemConfig::default())),
+            queue: vq.create_queue(),
+            interrupt_cb: Arc::new(NoopVirtioInterrupt {}),
+            queue_evt: evt(),
+            kill_evt: evt(),
+            pause_evt: evt(),
+            hugepages: false,
+            dma_mapping_handlers: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+
+        assert!(handler.process_queue().unwrap());
+        assert_eq!(vq.used.idx.get(), 1);
+        let used_len = mem
+            .read_obj(GuestAddress(vq.used.ring[0].location.0 + 4))
+            .unwrap();
+        let mut resp = VirtioMemResp::default();
+        mem.read_slice(resp.as_mut_bytes(), GuestAddress(0x3000))
+            .unwrap();
+        (used_len, resp.resp_type)
+    }
+
+    #[test]
+    fn unparsable_request_reports_error() {
+        let resp_len = size_of::<VirtioMemResp>() as u32;
+        let req_len = size_of::<VirtioMemReq>() as u32;
+
+        // Request descriptor too short.
+        assert_eq!(
+            process_request(4, 0, resp_len),
+            (resp_len, VIRTIO_MEM_RESP_ERROR)
+        );
+        // Request in a device-writable descriptor.
+        assert_eq!(
+            process_request(req_len, VRING_DESC_F_WRITE, resp_len),
+            (resp_len, VIRTIO_MEM_RESP_ERROR)
+        );
+        // No room for a response: the buffer is left alone.
+        assert_eq!(
+            process_request(4, 0, resp_len - 1),
+            (0, VIRTIO_MEM_RESP_ACK)
         );
     }
 }
